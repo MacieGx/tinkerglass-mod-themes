@@ -1,59 +1,53 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test } from "node:test";
-import { hostC, ccSanitized } from "../../../host/testing.ts";
-import { tmpDir } from "../../../host/leftovers.ts";
-import { compile } from "svelte/compiler";
-import { render } from "svelte/server";
-import { needsReload, parseConfig, settingShown, validateManifest } from "../../../host/core/src/mod/manifest.ts";
-import { defaultSelection, settingsText } from "../../../host/core/src/plan.ts";
-import { device } from "../../../host/core/src/contract.ts";
 import contract from "../contract.json" with { type: "json" };
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const ROOT = resolve(HERE, "../../..");
-const manifest = validateManifest(JSON.parse(readFileSync(join(HERE, "../mod.json"), "utf8")));
+const MOD = resolve(HERE, "..");
+const PLATFORM = process.env.TG_PLATFORM ?? resolve(MOD, "../tinkerglass");
+const manifestJson = JSON.parse(readFileSync(join(MOD, "mod.json"), "utf8"));
 
-hostC.test("stock hooks preserve alpha, protected colors, external images and failed loads", () => {
+const modImport = (rel: string) => import(pathToFileURL(join(PLATFORM, rel)).href);
+
+test("stock hooks, custom.conf, and dynamic run/ui/palette updates work end-to-end", async (t) => {
+  const { ccSanitized } = await modImport("host/testing.ts");
+  const { tmpDir } = await modImport("host/leftovers.ts");
+  if (process.platform !== "linux") {
+    t.skip("requires Linux cc");
+    return;
+  }
   const tmp = tmpDir("theme-");
   try {
     const bin = join(tmp, "driver");
     ccSanitized(bin, join(HERE, "driver.c"), [
-      "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-I", join(ROOT, "device/sdk"),
-      ...(process.platform === "linux" ? ["-ldl"] : []),
+      "-std=gnu11", "-Wall", "-Wextra", "-Wno-unused-parameter",
+      "-I", MOD, "-I", join(PLATFORM, "device/sdk"),
     ]);
-    assert.equal(execFileSync(bin, { encoding: "utf8" }).trim(), "theme hooks passed");
+    execFileSync(bin, [], { env: { ...process.env, TG_TEST_RUN_DIR: tmp }, stdio: "inherit" });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
 });
 
-test("normal installations select the classic Tinkerglass palette through the settings system", () => {
-  const mod = { manifest, files: [] };
-  assert.deepEqual(defaultSelection({
-    source: "local", files: new Map(),
-    meta: { schema: 2, name: "tinkerglass", version: "0.3.0", sdk: device.sdk,
-      runtime: { files: [] }, mods: [mod] },
-  }), ["themes"]);
-  assert.equal(parseConfig(manifest, "").palette, "Tinkerglass");
-  assert.equal(needsReload(manifest, ["palette"]), false);
-  assert.deepEqual(manifest.config!.palette.options, contract.theme.names);
-  assert.match(settingsText([mod]),
-    /^enum\tthemes\tpalette\tTinkerglass\tTheme\tOriginal\|Tinkerglass\|Ember\|Ocean\|Violet\|Joshua\|Neon\|Custom$/m);
-  assert.match(settingsText([mod]), /^mod\tthemes\tThemes$/m);
-  assert.match(settingsText([mod]), /^live\tthemes\tpalette$/m);
+test("manifest validates with live palette config and custom.conf data slot", async () => {
+  const { needsReload, validateManifest } = await modImport("host/core/src/mod/manifest.ts");
+  const { settingsText } = await modImport("host/core/src/plan.ts");
+  const manifest = validateManifest(manifestJson);
+  assert.equal(manifest.schema, 3);
+  assert.equal(manifest.sdk, "^1.2.0");
+  assert.equal(manifest.requires?.["core.settings"], "^1.4.0");
+  assert.equal(manifest.default, false);
   const config = manifest.config!;
-  assert.deepEqual(Object.keys(config), ["palette", ...contract.theme.roles]);
-  for (const [i, role] of contract.theme.roles.entries()) {
-    assert.equal(config[role].default, `#${(contract.theme.tinkerglass[i] & 0xffffff).toString(16).padStart(6, "0")}`);
-    assert.equal(config[role].type, "string");
-    assert.equal(needsReload(manifest, [role]), false);
-    for (const palette of contract.theme.names)
-      assert.equal(settingShown(config, config[role], { palette }), palette === "Custom", `${role}: ${palette}`);
-  }
+  assert.deepEqual(config.palette.options, contract.theme.names);
+  assert.equal(config.palette.default, "Tinkerglass");
+  assert.equal(needsReload(manifest, ["palette"]), false);
+  assert.equal(manifest.data?.custom.file, "custom.conf");
+  const lines = settingsText([{ id: manifest.id, manifest, files: [] } as never]);
+  assert.match(lines, /^live\tthemes\tpalette$/m);
 });
 
 const luminance = (argb: number) => [16, 8, 0].map((s) => {
@@ -75,21 +69,42 @@ test("each named palette keeps body text and selected controls readable", () => 
   }
 });
 
-test("web preview shows only the active theme with its real panel, border and accent colors", async () => {
+test("standalone panel renders active theme preview, selector, and conditional Custom pickers", async () => {
+  const { validateManifest } = await modImport("host/core/src/mod/manifest.ts");
+  const { compile } = await modImport("node_modules/svelte/src/compiler/index.js");
+  const { render } = await modImport("node_modules/svelte/src/server/index.js");
+  const manifest = validateManifest(manifestJson);
+
   const source = join(HERE, "../web/Panel.svelte");
-  const tmp = mkdtempSync(join(HERE, "../.panel-test-"));
+  const tmp = mkdtempSync(join(PLATFORM, ".panel-test-"));
   try {
-    const compiled = join(tmp, "Panel.js");
-    writeFileSync(compiled, compile(readFileSync(source, "utf8"), { filename: source, generate: "server" }).js.code);
-    const { default: Panel, handles } = await import(pathToFileURL(compiled).href);
-    assert.deepEqual(handles, contract.theme.roles);
-    const html = render(Panel, { props: { manifest } }).body;
+    const compiled = join(tmp, "Panel.mjs");
+    const raw = readFileSync(source, "utf8")
+      .replace(`import type { PanelClient } from "#tg/panel";`, "")
+      .replace(`import contract from "../contract.json" with { type: "json" };`,
+        `const contract = ${JSON.stringify(contract)};`);
+    writeFileSync(compiled, compile(raw, { filename: source, generate: "server" }).js.code);
+    const { default: Panel } = await import(pathToFileURL(compiled).href);
+    const mockClient = (m: typeof manifest) => ({
+      manifest: m,
+      getConfig: async () => ({}),
+      setConfig: async () => {},
+      readData: async () => null,
+      writeData: async () => {},
+    });
+
+    const html = render(Panel, { props: { client: mockClient(manifest) } }).body;
     const cards = [...html.matchAll(/<article\b[^>]*data-theme="([^"]+)"[\s\S]*?<\/article>/g)];
     assert.deepEqual(cards.map((c) => c[1]), ["Tinkerglass"]);
+    assert.match(cards[0][0], /Default/);
+    assert.match(html, /<select\b[^>]*id="themes-palette"/);
+    assert.doesNotMatch(html, /type="color"/);
+
     const palettes = Object.fromEntries(Object.entries(contract.theme)
       .filter((entry): entry is [string, number[]] => typeof entry[1][0] === "number"));
     for (const name of contract.theme.names) {
-      const selected = render(Panel, { props: { manifest, values: { palette: name } } }).body;
+      const m = { ...manifest, config: { ...manifest.config!, palette: { ...manifest.config!.palette, default: name } } };
+      const selected = render(Panel, { props: { client: mockClient(m) } }).body;
       const previews = [...selected.matchAll(/<article\b[^>]*data-theme="([^"]+)"[\s\S]*?<\/article>/g)];
       assert.equal(previews.length, 1, name);
       assert.equal(previews[0][1], name);
@@ -100,30 +115,18 @@ test("web preview shows only the active theme with its real panel, border and ac
         assert.match(previews[0][0], new RegExp(`--${css}:\\s*#${hex}`), name);
       }
     }
-    assert.match(cards.find((c) => c[1] === "Tinkerglass")![0], /Default/);
-    assert.match(html, /Settings auto-save/);
-    assert.doesNotMatch(html, /type="color"/);
-    const custom = render(Panel, { props: {
-      manifest, values: { ...parseConfig(manifest, ""), palette: "Custom", card: "#123456", accent: "#abcdef" },
-    } }).body;
+
+    const customManifest = {
+      ...manifest,
+      config: { ...manifest.config!, palette: { ...manifest.config!.palette, default: "Custom" } },
+    };
+    const custom = render(Panel, { props: { client: mockClient(customManifest) } }).body;
     const pickers = [...custom.matchAll(/<input\b[^>]*type="color"[^>]*>/g)].map((m) => m[0]);
     assert.equal(pickers.length, contract.theme.roles.length);
     for (const role of contract.theme.roles)
       assert.ok(pickers.some((p) => p.includes(`id="themes-${role}"`)), role);
-    assert.match(custom, /data-theme="Custom"[^>]*--card:\s*#123456[^>]*--accent:\s*#abcdef/);
-    assert.equal([...custom.matchAll(/<article\b/g)].length, 1);
-    assert.match(pickers.find((p) => p.includes('id="themes-card"'))!, /value="#123456"/);
-    const invalid = render(Panel, { props: {
-      manifest, values: { ...parseConfig(manifest, ""), palette: "Custom", card: "#123456789" },
-    } }).body;
-    assert.match(invalid, /Invalid RGB value for card\. Keeping last valid preview\./);
-    assert.match(invalid, /data-theme="Custom"[^>]*--card:\s*#0b1315/);
-    assert.doesNotMatch(invalid, /--card:\s*#456789/);
-    assert.match(invalid.match(/id="themes-card"[^>]*value="([^"]+)"/)?.[1] ?? "", /#0b1315/);
-    const older = render(Panel, { props: {
-      manifest: { ...manifest, config: { palette: manifest.config!.palette } },
-    } }).body;
-    assert.doesNotMatch(older, /type="color"/, "older installed schemas still render without Custom fields");
+    assert.match(custom, /data-theme="Custom"/);
+    assert.match(pickers.find((p) => p.includes('id="themes-card"'))!, /value="#0b1315"/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

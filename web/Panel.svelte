@@ -1,45 +1,119 @@
-<script module lang="ts">
-  import contract from "../contract.json" with { type: "json" };
-  export const handles = contract.theme.roles;
-</script>
-
 <script lang="ts">
-  import { settingShown, type ConfigValue, type Manifest } from "#core/mod/manifest.ts";
+  import { onDestroy } from "svelte";
+  import type { PanelClient } from "#tg/panel";
+  import contract from "../contract.json" with { type: "json" };
 
-  let { manifest, values = {}, onedit }: {
-    manifest: Manifest;
-    values?: Record<string, ConfigValue>;
-    onedit?: (key: string, value: ConfigValue, commit?: boolean) => void;
-  } = $props();
-  const { theme } = contract;
+  let { client }: { client: PanelClient } = $props();
+  const manifest = client.manifest;
+
+  const theme = contract.theme;
   const palettes = Object.fromEntries(Object.entries(theme)
     .filter((entry): entry is [string, number[]] => typeof entry[1][0] === "number"));
-  const swatches = ["accent", "card", "card_edge", "selection", "text"];
-  const hex = (palette: number[], role: string) =>
-    `#${(palette[theme.roles.indexOf(role)] & 0xffffff).toString(16).padStart(6, "0")}`;
-  const rgbPattern = /^#[\da-f]{6}$/i;
-  const configuredColor = (role: string) =>
-    String(values[role] ?? manifest.config?.[role]?.default ?? hex(theme.tinkerglass, role));
-  let lastValid = $state(Object.fromEntries(theme.roles.map((role) => [role,
-    rgbPattern.test(configuredColor(role)) ? configuredColor(role) : hex(theme.tinkerglass, role)])));
-  $effect(() => {
-    for (const role of theme.roles) {
-      const value = configuredColor(role);
-      if (rgbPattern.test(value)) lastValid[role] = value;
-    }
-  });
-  const invalidRoles = $derived(theme.roles.filter((role) => !rgbPattern.test(configuredColor(role))));
+  const index = Object.fromEntries(theme.roles.map((role, i) => [role, i]));
+  const swatches = ["bg_bottom", "card", "rail", "tile", "selection", "card_edge", "accent", "text", "muted"];
+  const rgbPattern = /^#[0-9a-f]{6}$/i;
+  const labels: Record<string, string> = {
+    bg_bottom: "Background bottom",
+    line: "Divider",
+    text: "Text",
+    muted: "Muted text",
+    accent: "Accent",
+    accent_ink: "Accent text",
+    mark_end: "Logo gradient end",
+    off: "Inactive controls",
+    card: "Panel background",
+    card_edge: "Panel border",
+    rail: "Sidebar background",
+    rail_row: "Sidebar row",
+    tile: "Tile background",
+    selection: "Selected row",
+    chip: "Chip background",
+    deep: "Deep accent",
+  };
+
+  const hex = (colors: number[], role: string) =>
+    `#${(colors[index[role]] & 0xffffff).toString(16).padStart(6, "0")}`;
+  const defaults = () => Object.fromEntries(theme.roles.map((role) => [role, hex(theme.tinkerglass, role)]));
+
+  let chosen = $state(String(manifest.config?.palette?.default ?? "Tinkerglass"));
+  let customColors = $state<Record<string, string>>(defaults());
+  let saving = $state(false);
+  let error = $state("");
+
+  const paletteOptions = $derived(manifest.config?.palette?.options ?? theme.names);
+  const invalidRoles = $derived(theme.roles.filter((role) => !rgbPattern.test(customColors[role] ?? "")));
   const custom = $derived(theme.roles.map((role, i) => {
-    const value = configuredColor(role);
+    const value = customColors[role] ?? "";
+    const fallback = hex(theme.tinkerglass, role);
     return (theme.tinkerglass[i] & 0xff000000) |
-      Number.parseInt((rgbPattern.test(value) ? value : lastValid[role]).slice(1), 16);
+      Number.parseInt((rgbPattern.test(value) ? value : fallback).slice(1), 16);
   }));
-  const name = $derived(String(values.palette ?? manifest.config?.palette.default));
-  const palette = $derived(name === "Custom" ? custom : palettes[name === "Original" ? "tinkerglass" : name.toLowerCase()]);
+  const palette = $derived(chosen === "Custom" ? custom : palettes[chosen === "Original" ? "tinkerglass" : chosen.toLowerCase()]);
+
+  function parseCustomConf(text: string): Record<string, string> {
+    const next = defaults();
+    for (const raw of text.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line.startsWith("#")) continue;
+      const eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      const key = line.slice(0, eq).trim();
+      const value = line.slice(eq + 1).trim();
+      if (key in next) next[key] = value;
+    }
+    return next;
+  }
+
+  let alive = true;
+  const refresh = async () => {
+    try {
+      const [config, data] = await Promise.all([client.getConfig(), client.readData("custom")]);
+      if (!alive || saving) return;
+      chosen = config.palette ?? String(manifest.config?.palette?.default ?? "Tinkerglass");
+      if (data) customColors = parseCustomConf(new TextDecoder().decode(data));
+    } catch (e) {
+      if (alive) error = e instanceof Error ? e.message : String(e);
+    }
+  };
+  void refresh();
+  const poll = setInterval(() => void refresh(), 5000);
+  onDestroy(() => { alive = false; clearInterval(poll); });
+
+  async function setTheme(next: string) {
+    saving = true;
+    error = "";
+    const prev = chosen;
+    chosen = next;
+    try {
+      await client.setConfig({ palette: next });
+    } catch (e) {
+      chosen = prev;
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function setColor(role: string, value: string) {
+    saving = true;
+    error = "";
+    const prev = customColors;
+    const next = { ...customColors, [role]: value };
+    customColors = next;
+    try {
+      const body = theme.roles.map((r) => `${r}=${next[r]}`).join("\n") + "\n";
+      await client.writeData("custom", new TextEncoder().encode(body));
+    } catch (e) {
+      customColors = prev;
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      saving = false;
+    }
+  }
 </script>
 
 <section class="stack" aria-label="Theme preview">
-  <article class="scheme" data-theme={name}
+  <article class="scheme" data-theme={chosen}
     style:--card={hex(palette, "card")} style:--edge={hex(palette, "card_edge")}
     style:--rail={hex(palette, "rail")} style:--selection={hex(palette, "selection")}
     style:--text={hex(palette, "text")} style:--muted={hex(palette, "muted")}
@@ -48,8 +122,8 @@
       <div class="rail"><span class="active">Home</span><span>Settings</span></div>
       <div class="pane"><strong>tinkerglass</strong><span class="selected">Theme</span><span>Menu preview</span></div>
     </div>
-    <div class="name"><strong>{name}</strong>
-      {#if name === manifest.config?.palette.default}<span class="small muted">Default</span>{/if}
+    <div class="name"><strong>{chosen}</strong>
+      {#if chosen === manifest.config?.palette?.default}<span class="small muted">Default</span>{/if}
     </div>
     <div class="swatches">
       {#each swatches as role (role)}
@@ -57,28 +131,41 @@
           title="{role.replaceAll("_", " ")}: {hex(palette, role)}"></span>
       {/each}
     </div>
-    {#if name === "Original"}<span class="small muted">Original console; DJI unchanged.</span>{/if}
+    {#if chosen === "Original"}<span class="small muted">Original console; DJI unchanged.</span>{/if}
   </article>
-  {#if manifest.config?.card && settingShown(manifest.config, manifest.config.card, values)}
+
+  <div class="field">
+    <label class="small" for="themes-palette">{manifest.config?.palette?.label ?? "Theme"}
+      <select id="themes-palette" value={chosen} disabled={saving}
+        onchange={(e) => void setTheme(e.currentTarget.value)}>
+        {#each paletteOptions as option (option)}<option value={option}>{option}</option>{/each}
+      </select>
+    </label>
+    {#if manifest.config?.palette?.help}<span class="small muted">{manifest.config.palette.help}</span>{/if}
+  </div>
+
+  {#if chosen === "Custom"}
     <fieldset class="custom">
       <legend>Custom colors</legend>
       <p class="small muted">RGB colors; existing transparency is preserved. Warning and status colors stay unchanged.</p>
       {#if invalidRoles.length}
-        <p class="small error" role="alert">Invalid RGB value for {invalidRoles.join(", ")}. Keeping last valid preview.</p>
+        <p class="small error" role="alert">Invalid RGB value for {invalidRoles.join(", ")}. Keeping fallback preview.</p>
       {/if}
       <div class="color-grid">
         {#each theme.roles as role (role)}
           <label class="small" for="themes-{role}">
-            <span>{manifest.config[role].label}</span>
-            <input id="themes-{role}" type="color" value={hex(custom, role)} disabled={!onedit}
-              onchange={(e) => onedit?.(role, e.currentTarget.value)} />
+            <span>{labels[role] ?? role}</span>
+            <input id="themes-{role}" type="color" value={hex(custom, role)} disabled={saving}
+              onchange={(e) => void setColor(role, e.currentTarget.value)} />
             <code>{hex(custom, role)}</code>
           </label>
         {/each}
       </div>
     </fieldset>
   {/if}
-  <p class="small muted">Choose Theme below. Settings auto-save and are shared with the goggles' Settings / Themes page. Choose Custom to edit individual colors here. Changes apply live, without restarting the UI.</p>
+
+  {#if error}<p class="small error" role="alert">{error}</p>{/if}
+  <p class="small muted">Changes auto-save and apply live without restarting the goggles UI.</p>
 </section>
 
 <style>

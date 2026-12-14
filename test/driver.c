@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static void *fake_dlsym(void *, const char *);
@@ -15,7 +16,6 @@ static int fake_dladdr(const void *, Dl_info *);
 #undef dladdr
 
 static const char *choice = "Original";
-static const char *custom_values[TG_THEME_ROLES_COUNT];
 static const char *missing;
 static int library, other, errors, warnings, args[4], loads, load_ok = 1;
 static bitmap stock = { .format = 1, .w = 3, .h = 2 };
@@ -96,39 +96,42 @@ static int fake_dladdr(const void *p, Dl_info *info) {
     return 1;
 }
 
-static int config(const char *mod, const char *key, char *out, int n) {
-    if (!mod && !strcmp(key, "palette")) {
-        if (!choice) return -1;
-        return snprintf(out, n, "%s", choice);
+static int host_path(int kind, const char *mod, char *out, int n) {
+    const char *dir = getenv("TG_TEST_RUN_DIR");
+    if (!dir) return -1;
+    if (kind == TG_PATH_KIND_RUN) {
+        int r = snprintf(out, (size_t)n, "%s/run/%s", dir, mod ? mod : "themes");
+        return r >= 0 && r < n ? r : -1;
     }
-    assert(mod && !strcmp(mod, "themes"));
-    for (int i = 0; i < TG_THEME_ROLES_COUNT; i++)
-        if (!strcmp(key, THEME_ROLES[i]))
-            return custom_values[i] ? snprintf(out, n, "%s", custom_values[i]) :
-                   snprintf(out, n, "#%06x", THEME_PALETTES[0].color[i] & 0xffffffu);
-    assert(0);
+    if (kind == TG_PATH_KIND_DATA) {
+        int r = snprintf(out, (size_t)n, "%s/data/%s", dir, mod ? mod : "themes");
+        return r >= 0 && r < n ? r : -1;
+    }
     return -1;
 }
 
-static int config_many(const char *mod, int count, const char *const *keys, char *const *out, int n) {
-    assert(!mod && count == TG_THEME_ROLES_COUNT + 1);
-    for (int j = 0; j < count; j++) {
-        if (!strcmp(keys[j], "palette")) {
-            if (!choice) return -1;
-            snprintf(out[j], n, "%s", choice);
-            continue;
-        }
-        int found = 0;
-        for (int i = 0; i < TG_THEME_ROLES_COUNT; i++) {
-            if (strcmp(keys[j], THEME_ROLES[i])) continue;
-            if (custom_values[i]) snprintf(out[j], n, "%s", custom_values[i]);
-            else snprintf(out[j], n, "#%06x", THEME_PALETTES[0].color[i] & 0xffffffu);
-            found = 1;
-            break;
-        }
-        assert(found);
+static void write_custom_conf(const char *body) {
+    char dir[512], path[544];
+    assert(host_path(TG_PATH_KIND_DATA, NULL, dir, sizeof dir) > 0);
+    mkdir(dir, 0755);
+    snprintf(path, sizeof path, "%s/custom.conf", dir);
+    if (!body) {
+        unlink(path);
+        return;
     }
-    return 0;
+    FILE *fp = fopen(path, "w");
+    assert(fp);
+    fputs(body, fp);
+    fclose(fp);
+}
+
+static int config(const char *mod, const char *key, char *out, int n) {
+    if (!mod && !strcmp(key, "palette")) {
+        if (!choice) return -1;
+        return snprintf(out, (size_t)n, "%s", choice);
+    }
+    assert(0);
+    return -1;
 }
 
 static void log_message(char level, const char *component, const char *fmt, ...) {
@@ -139,7 +142,8 @@ static void log_message(char level, const char *component, const char *fmt, ...)
 }
 
 static const tg_host host = {
-    .mod_id = "themes", .cfg_get = config, .cfg_get_many = config_many, .log = log_message,
+    .mod_id = "themes", .cfg_get = config,
+    .path = host_path, .log = log_message,
 };
 
 static uint32_t pixel(uint32_t rgb, unsigned a) {
@@ -166,7 +170,30 @@ static void draw_cached_panel(void) {
     cached = 1;
 }
 
+static void assert_palette_file(const tg_palette *want) {
+    char p[512];
+    if (host_path(TG_PATH_KIND_RUN, TG_PALETTE_FILE, p, sizeof p) < 0) return;
+    FILE *fp = fopen(p, "rb");
+    if (!want) {
+        assert(!fp);
+        return;
+    }
+    assert(fp);
+    tg_palette_file f;
+    assert(fread(&f, 1, sizeof f, fp) == sizeof f);
+    assert(fgetc(fp) == EOF);
+    fclose(fp);
+    assert(f.magic == TG_PALETTE_MAGIC && f.version == TG_PALETTE_VERSION);
+    assert(memcmp(&f.palette, want, sizeof *want) == 0);
+}
+
 int main(void) {
+    char data_root[512];
+    snprintf(data_root, sizeof data_root, "%s/data", getenv("TG_TEST_RUN_DIR"));
+    mkdir(data_root, 0755);
+    snprintf(data_root, sizeof data_root, "%s/run", getenv("TG_TEST_RUN_DIR"));
+    mkdir(data_root, 0755);
+
     assert(CoreRoot__DoesNeedUpdate(&library) == 0);
     packed(TG_THEME_STOCK_ACCENT, 127, TG_THEME_STOCK_ACCENT);
     assert(!theme_palette("unknown"));
@@ -175,6 +202,7 @@ int main(void) {
         choice = THEME_NAMES[i];
         assert(tg_mod_init(&host) == 0);
         const tg_palette *p = g_palette;
+        assert_palette_file(p);
         if (!strcmp(choice, "Custom")) assert(!memcmp(p, &THEME_PALETTES[0], sizeof *p));
         uint32_t accent = p ? p->color[TG_PAL_ACCENT] : TG_THEME_STOCK_ACCENT;
         const ew_rect clip = { -3, 4, 200, 300 }, area = { 1, 2, 100, 150 };
@@ -255,8 +283,8 @@ int main(void) {
                     faded |= ((edge >> sh & 255) / 2) << sh;
                 }
                 uint32_t border[] = { edge, center, middle, 0xdeadbeef, faded, 0, center, 0xdeadbeef };
-                background.pixels = (void *)border;
-                assert(EwBmpLoadFrame(&stock, 0, &background) == 1);
+                surface edge_bg = { .pixels = (void *)border, .pitch_x = 4, .pitch_y = 16 };
+                assert(EwBmpLoadFrame(&stock, 0, &edge_bg) == 1);
                 assert(border[0] == (p ? p->color[TG_PAL_CARD_EDGE] : edge));
                 assert(border[1] == (p ? p->color[TG_PAL_CARD] : center));
                 assert(border[3] == 0xdeadbeef && border[5] == 0 && border[7] == 0xdeadbeef);
@@ -280,6 +308,7 @@ int main(void) {
     resource_offset = TG_THEME_STOCK_MENU_BACKGROUND_OFFSET;
     choice = "Original";
     assert(tg_mod_init(&host) == 0);
+    assert_palette_file(NULL);
     draw_cached_panel();
     for (int i = 0; i < TG_THEME_NAMES_COUNT; i++) {
         choice = THEME_NAMES[i];
@@ -289,6 +318,7 @@ int main(void) {
         pending_tasks = 3;
         int before = cleans;
         const tg_palette *next = !strcmp(choice, "Custom") ? &g_custom : theme_palette(choice);
+        assert_palette_file(!strcmp(choice, "Custom") ? &g_wanted.custom : next);
         assert(CoreRoot__DoesNeedUpdate(&library) >= 0);
         assert(cleans == before + (previous != next));
         if (previous != next) assert(!cached && !pending_tasks);
@@ -298,10 +328,9 @@ int main(void) {
         assert(cached_pixels[1] == (next ? next->color[TG_PAL_CARD_EDGE] : TG_THEME_STOCK_MENU_BACKGROUND_BORDER));
         assert(g_palette == next);
     }
-    /* A second Custom edit must invalidate even though its palette pointer is unchanged. */
-    custom_values[TG_PAL_CARD] = "#123aBC";
-    custom_values[TG_PAL_LINE] = "#010203";
-    tg_mod_changed(TG_CHANGED_CONFIG);
+    /* Custom data file edits arrive via TG_CHANGED_DATA and keep role opacity. */
+    write_custom_conf("card=#123aBC\nline=#010203\n");
+    tg_mod_changed(TG_CHANGED_DATA);
     assert(g_palette->color[TG_PAL_CARD] == THEME_PALETTES[0].color[TG_PAL_CARD]);
     int custom_cleans = cleans;
     pending_tasks = 2;
@@ -309,21 +338,24 @@ int main(void) {
     draw_cached_panel();
     assert(cleans == custom_cleans + 1 && cached_pixels[0] == 0xff123abc);
     assert(g_palette->color[TG_PAL_LINE] == 0x30010203);
+    assert_palette_file(&g_custom);
     const char *invalid[] = { "", "#12345", "#1234567", "123456", "#12gg00",
-                              "#123456 trailing text", "#123456\n" };
+                              "#123456 trailing text" };
     for (size_t i = 0; i < sizeof invalid / sizeof invalid[0]; i++) {
-        custom_values[TG_PAL_CARD] = invalid[i];
+        char line[128];
+        snprintf(line, sizeof line, "card=%s\n", invalid[i]);
+        write_custom_conf(line);
         int before_errors = errors;
-        tg_mod_changed(TG_CHANGED_CONFIG);
+        tg_mod_changed(TG_CHANGED_DATA);
         CoreRoot__DoesNeedUpdate(&library);
         assert(errors == before_errors + 1 && cleans == custom_cleans + 1);
         assert(g_palette->color[TG_PAL_CARD] == 0xff123abc);
     }
     errors = 0;
-    custom_values[TG_PAL_CARD] = "#654321";
-    tg_mod_changed(TG_CHANGED_CONFIG);
-    custom_values[TG_PAL_CARD] = "#abcdef";
-    tg_mod_changed(TG_CHANGED_CONFIG);
+    write_custom_conf("card=#654321\n");
+    tg_mod_changed(TG_CHANGED_DATA);
+    write_custom_conf("card=#abcdef\n");
+    tg_mod_changed(TG_CHANGED_DATA);
     CoreRoot__DoesNeedUpdate(&library);
     assert(g_palette->color[TG_PAL_CARD] == 0xffabcdef);
     assert(THEME_PALETTES[0].color[TG_PAL_CARD] == 0xff0b1315);
@@ -335,19 +367,19 @@ int main(void) {
     draw_cached_panel();
     assert(!g_palette && cached_pixels[0] == TG_THEME_STOCK_MENU_BACKGROUND_FILL &&
            cached_pixels[1] == TG_THEME_STOCK_MENU_BACKGROUND_BORDER);
+    assert_palette_file(NULL);
     int before = cleans;
     choice = NULL;
-    tg_mod_changed(TG_CHANGED_DATA);
-    assert(!errors);
     tg_mod_changed(TG_CHANGED_CONFIG);
     CoreRoot__DoesNeedUpdate(&library);
     assert(errors == 1 && cleans == before && !g_palette);
     assert(tg_mod_init(&host) == -1);
     choice = "Custom";
-    custom_values[TG_PAL_CARD] = "#123456789";
+    write_custom_conf("card=#123456789\n");
     int before_warnings = warnings;
     assert(tg_mod_init(&host) == 0 && !g_palette && g_applied == 0);
     assert(warnings == before_warnings + 1);
+    write_custom_conf(NULL);
     choice = "Ember";
     missing = "EwBmpLoadFrame";
     assert(tg_mod_init(&host) == -1);

@@ -1,10 +1,9 @@
 # Themes
 
 Matching palettes for the tinkerglass console and DJI's stock UI on Goggles 3,
-firmware 01.00.1600. Included by default in normal installations (beta), with
-**Tinkerglass**, the console's original palette, selected.
+firmware 01.00.1600.
 
-Choose **More → tinkerglass → Settings → Themes → Theme**:
+Choose **More → tinkerglass → Mods → Themes → Theme**:
 
 | Theme | Accent | Surfaces |
 |---|---|---|
@@ -17,74 +16,21 @@ Choose **More → tinkerglass → Settings → Themes → Theme**:
 | Neon | Electric green (`#18FF62`) | Forest-black |
 | Custom | Configurable | Configurable |
 
-The web panel previews only the active palette's surfaces, borders, text and accent.
-Choose **Theme** in its standard settings form; changes auto-save through the same
-`themes.palette` setting as the goggles console. Choices apply live, without
-restarting the goggles UI or closing the console. From the host:
-`./tg config themes palette=Ember`. Removing the mod restores the original colors;
-a saved choice has no effect while the mod is not selected.
+The web panel previews the active palette, switches themes, and exposes color
+pickers for all 16 palette roles when **Custom** is chosen (stored in
+`data/themes/custom.conf`). Changes apply live without restarting the goggles UI.
+From the host CLI: `./tg config themes palette=Ember`. Removing the mod or
+choosing **Original** restores stock colors cleanly.
 
-Choose **Custom** to reveal a web color picker for each of the 24 palette roles.
-Custom colors start with the original Tinkerglass palette and persist when choosing
-another theme. The goggles can select Custom; individual colors are edited through
-the web panel or CLI, for example:
-
-```sh
-./tg config themes palette=Custom 'card=#101820' 'card_edge=#29434e' 'accent=#18ff62'
-```
-
-Color values must be exactly `#RRGGBB` (case-insensitive); config writes reject malformed
-values. RGB changes preserve each role's existing opacity, including translucent dividers.
-If an invalid value is already saved, startup falls back to **Original**; invalid live edits
-keep the last valid palette. Custom colors can reduce contrast, so choose readable
-text/background pairs. Diagnostic rows and details retain a fixed readable surface and ink;
-warning, error and status colors remain protected.
+Each line in `custom.conf` has the form `role=#RRGGBB`. Missing roles fall back to
+the Tinkerglass palette; RGB changes preserve each role's existing opacity
+(including translucent dividers). Diagnostic rows and error details retain
+protected readable surfaces and inks.
 
 ## Rendering
 
-The palettes and stock color matches live in [contract.json](contract.json).
-The console passes the selected palette to the UI toolkit; warnings, errors and
-status dots keep their semantic colors.
-
-DJI's UI is Embedded Wizard 11 in `libew_gls.so`, rendered by
-`libewrte_gfx_soft.11.00.so`. Many menu colors are inlined, so wrapping the theme
-getter does not affect them. The mod instead wraps:
-
-- `EwPackColor`: exact RGB matches in drawing colors, before premultiplication.
-- `EwFillRectangle`: the stock translucent-black menu-row fill, using the
-  console's opaque selection color without changing black text or bitmap tint.
-- `EwBmpLoadFrame`: decoded RGBA8888 built-in UI art, including focus rings and
-  selected icons.
-- `EwBmpLoadClut`: decoded indexed UI palettes.
-- `CoreRoot__DoesNeedUpdate`: applies a pending palette on the UI thread, drains
-  queued drawing with `EwFlushTasks`, drops decoded resources through
-  `EwCleanSurfaceCache`, and invalidates the root for a complete repaint.
-
-The loader reads the palette from one committed config revision and publishes a locked
-snapshot of the next choice and custom colors; only the UI thread changes the active custom
-palette after draining drawing tasks. Its initial file stamps precede module initialization,
-so changes made during init are delivered after the watcher starts. The watcher never touches
-UI objects or surfaces. Primitive colors are packed at drawing time, not stored
-themed in widgets. The engine reloads discarded bitmap pixels from their
-unchanged resources, so repeated switches retain original alpha and border
-shading, and **Original** can restore the stock artwork exactly. No decoded
-surface pointers are retained. The open console also follows external changes.
-
-The stock menu panel and selected-row backgrounds are stretched bitmap assets,
-not flat drawing colors. Their firmware-specific resource offsets live in the
-contract. These two assets use the console's card and selection colors, with
-opaque interiors and antialiased corners, so wallpaper cannot alter their colors.
-The panel's lighter stroke uses the console's card-edge color; its original
-fill/stroke blend and rounded-edge coverage are retained.
-
-The bitmap hooks accept only resources whose descriptors reside in the stock
-UI library. They change decoded RAM, never resource data or files. Alpha is
-preserved outside background assets and the menu-row fill. Other white/black
-drawing colors, safety red/orange/green, external JPEG backgrounds, video and
-other mods' generated bitmaps are unchanged. Outside the background assets, only
-the listed exact colors change; arbitrary artwork and other colors are not
-globally hue-shifted.
-
-No constructors, direct widget-field mutation, instruction patches or firmware assets.
-Symbol and surface failures are reported. Host tests use synthetic bitmap data;
-hardware validation and untested cases are listed in [safety](../../docs/safety.md).
+The 16 core palette roles and stock color matches live in [contract.json](contract.json).
+When a non-Original palette is active, the mod publishes a `tg_palette_file`
+snapshot to `<run>/ui/palette` for the console and recolors DJI's stock Embedded
+Wizard primitives/bitmaps in memory on the UI thread; choosing **Original** leaves
+both UIs untouched and removes `<run>/ui/palette`.
