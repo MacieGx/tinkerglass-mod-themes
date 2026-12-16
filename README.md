@@ -47,7 +47,9 @@ protected readable surfaces and inks.
 ## Add a theme
 
 1. Add its name to `theme.names` in [contract.json](contract.json) and to `palette.options` and
-   `dark.when` in [mod.json](mod.json). A setting holds at most 12 choices.
+   `dark.when` in [mod.json](mod.json). A setting holds at most 16 choices and the list is full:
+   replace a theme, or raise the platform's limit first (`contract/mod.schema.json`, `MAX_OPTS` in
+   `core.settings`, `Field.options` in `device/core/link/nanopb.options`).
 2. Add its 16 colors to `theme` (opaque but for `line`: DJI's menus use them too; a translucent
    console palette goes into `theme_console`) and its light variant to `theme_light`, under the name in lower
    case with `_` for other characters. Values are `0xAARRGGBB` as decimal numbers, in `roles` order.
