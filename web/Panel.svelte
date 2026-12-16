@@ -9,6 +9,8 @@
   const theme = contract.theme;
   const palettes = Object.fromEntries(Object.entries(theme)
     .filter((entry): entry is [string, number[]] => typeof entry[1][0] === "number"));
+  const lights: Record<string, number[]> = contract.theme_light;
+  const key = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, "_");
   const index = Object.fromEntries(theme.roles.map((role, i) => [role, i]));
   const swatches = ["bg_bottom", "card", "rail", "tile", "selection", "card_edge", "accent", "text", "muted"];
   const rgbPattern = /^#[0-9a-f]{6}$/i;
@@ -36,6 +38,7 @@
   const defaults = () => Object.fromEntries(theme.roles.map((role) => [role, hex(theme.tinkerglass, role)]));
 
   let chosen = $state(String(manifest.config?.palette?.default ?? "Tinkerglass"));
+  let dark = $state(manifest.config?.dark?.default !== false);
   let customColors = $state<Record<string, string>>(defaults());
   let saving = $state(false);
   let error = $state("");
@@ -48,7 +51,9 @@
     return (theme.tinkerglass[i] & 0xff000000) |
       Number.parseInt((rgbPattern.test(value) ? value : fallback).slice(1), 16);
   }));
-  const palette = $derived(chosen === "Custom" ? custom : palettes[chosen === "Original" ? "tinkerglass" : chosen.toLowerCase()]);
+  const named = $derived(chosen !== "Custom" && chosen !== "Original");
+  const palette = $derived(chosen === "Custom" ? custom
+    : (named && !dark ? lights : palettes)[named ? key(chosen) : "tinkerglass"] ?? palettes.tinkerglass);
 
   function parseCustomConf(text: string): Record<string, string> {
     const next = defaults();
@@ -70,6 +75,7 @@
       const [config, data] = await Promise.all([client.getConfig(), client.readData("custom")]);
       if (!alive || saving) return;
       chosen = config.palette ?? String(manifest.config?.palette?.default ?? "Tinkerglass");
+      dark = (config.dark ?? (manifest.config?.dark?.default === false ? "0" : "1")) !== "0";
       if (data) customColors = parseCustomConf(new TextDecoder().decode(data));
     } catch (e) {
       if (alive) error = e instanceof Error ? e.message : String(e);
@@ -88,6 +94,21 @@
       await client.setConfig({ palette: next });
     } catch (e) {
       chosen = prev;
+      error = e instanceof Error ? e.message : String(e);
+    } finally {
+      saving = false;
+    }
+  }
+
+  async function setDark(next: boolean) {
+    saving = true;
+    error = "";
+    const prev = dark;
+    dark = next;
+    try {
+      await client.setConfig({ dark: next ? "1" : "0" });
+    } catch (e) {
+      dark = prev;
       error = e instanceof Error ? e.message : String(e);
     } finally {
       saving = false;
@@ -132,6 +153,7 @@
       {/each}
     </div>
     {#if chosen === "Original"}<span class="small muted">Original console; DJI unchanged.</span>{/if}
+    {#if named && !dark}<span class="small muted">Light console; DJI menus keep the dark palette.</span>{/if}
   </article>
 
   <div class="field">
@@ -143,6 +165,17 @@
     </label>
     {#if manifest.config?.palette?.help}<span class="small muted">{manifest.config.palette.help}</span>{/if}
   </div>
+
+  {#if named}
+    <div class="field">
+      <label class="small" for="themes-dark">
+        <input id="themes-dark" type="checkbox" checked={dark} disabled={saving}
+          onchange={(e) => void setDark(e.currentTarget.checked)} />
+        {manifest.config?.dark?.label ?? "Dark mode"}
+      </label>
+      {#if manifest.config?.dark?.help}<span class="small muted">{manifest.config.dark.help}</span>{/if}
+    </div>
+  {/if}
 
   {#if chosen === "Custom"}
     <fieldset class="custom">

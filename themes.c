@@ -43,12 +43,13 @@ static flush_fn g_flush;
 static clean_fn g_clean;
 static invalidate_fn g_invalidate;
 static int g_ready, g_applied;
-typedef struct { int index; tg_palette custom; } theme_choice;
+typedef struct { int index, dark; tg_palette custom; } theme_choice;
 static pthread_mutex_t g_choice_lock = PTHREAD_MUTEX_INITIALIZER;
 static theme_choice g_wanted;
 static tg_palette g_custom;
 static int g_pub_valid;
 static tg_palette g_pub_pal;
+static tg_style g_pub_style;
 
 static const struct { uintptr_t offset; int role; unsigned opacity; } BACKGROUNDS[] = {
     { TG_THEME_STOCK_MENU_BACKGROUND_OFFSET, TG_PAL_CARD, TG_THEME_STOCK_MENU_BACKGROUND_FILL >> 24 },
@@ -69,7 +70,9 @@ static int stock_bitmap(const bitmap *res) {
     return g_ui_base && dladdr(res, &info) && info.dli_fbase == g_ui_base;
 }
 
-static void publish_palette(const tg_host *host, const tg_palette *p) {
+/* A palette without shapes goes out as a version 1 file, which every console that has palettes reads. */
+static void publish_palette(const tg_host *host, const tg_palette *p, const tg_style *style) {
+    static const tg_style none;
     if (!host || !host->path) return;
     char dir[512], path[544], tmp[576];
     if (host->path(TG_PATH_KIND_RUN, "ui", dir, sizeof dir) < 0) return;
@@ -79,12 +82,17 @@ static void publish_palette(const tg_host *host, const tg_palette *p) {
         g_pub_valid = 0;
         return;
     }
-    if (g_pub_valid && memcmp(&g_pub_pal, p, sizeof *p) == 0) return;
+    if (!style) style = &none;
+    int styled = memcmp(style, &none, sizeof none) != 0;
+    if (g_pub_valid && memcmp(&g_pub_pal, p, sizeof *p) == 0 &&
+        memcmp(&g_pub_style, style, sizeof *style) == 0) return;
     if (mkdir(dir, 0755) < 0 && errno != EEXIST) {
         TG_LOG(host, TG_ERROR, "cannot create %s: %s", dir, strerror(errno));
         return;
     }
-    tg_palette_file f = { .magic = TG_PALETTE_MAGIC, .version = TG_PALETTE_VERSION, .palette = *p };
+    tg_style_file f = { .head = { .magic = TG_PALETTE_MAGIC, .palette = *p,
+                                  .version = styled ? TG_PALETTE_VERSION_STYLED : TG_PALETTE_VERSION },
+                        .style = *style };
     snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, (int)getpid());
     int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) {
@@ -92,7 +100,7 @@ static void publish_palette(const tg_host *host, const tg_palette *p) {
         return;
     }
     const unsigned char *buf = (const unsigned char *)&f;
-    size_t left = sizeof f;
+    size_t left = styled ? sizeof f : sizeof f.head;
     while (left) {
         ssize_t w = write(fd, buf, left);
         if (w < 0) {
@@ -110,11 +118,15 @@ static void publish_palette(const tg_host *host, const tg_palette *p) {
         return;
     }
     g_pub_pal = *p;
+    g_pub_style = *style;
     g_pub_valid = 1;
 }
 
-static const tg_palette *choice_palette(const theme_choice *c) {
-    return !strcmp(THEME_NAMES[c->index], "Custom") ? &c->custom : theme_palette(THEME_NAMES[c->index]);
+static void publish_choice(const tg_host *host, const theme_choice *c) {
+    const tg_style *style = NULL;
+    const tg_palette *p = !strcmp(THEME_NAMES[c->index], "Custom") ? &c->custom
+                          : theme_console(THEME_NAMES[c->index], c->dark, &style);
+    publish_palette(host, p, style);
 }
 
 static int read_custom_file(const tg_host *host, char buf[TG_THEME_ROLES_COUNT][32], const char *colors[TG_THEME_ROLES_COUNT]) {
@@ -170,11 +182,13 @@ static int read_custom_file(const tg_host *host, char buf[TG_THEME_ROLES_COUNT][
 }
 
 static int read_choice(const tg_host *host, theme_choice *choice, int fallback_invalid) {
-    char name[96] = "";
-    if (!host->cfg_get || host->cfg_get(NULL, "palette", name, sizeof name) < 0) {
+    char name[96] = "", dark[8] = "";
+    if (!host->cfg_get || host->cfg_get(NULL, "palette", name, sizeof name) < 0 ||
+        host->cfg_get(NULL, "dark", dark, sizeof dark) < 0) {
         TG_LOG(host, TG_ERROR, "theme settings unavailable");
         return -1;
     }
+    choice->dark = dark[0] != '0';
     for (int i = 0; i < TG_THEME_NAMES_COUNT; i++) {
         if (strcmp(name, THEME_NAMES[i])) continue;
         if (!strcmp(name, "Custom")) {
@@ -206,7 +220,7 @@ void tg_mod_changed(int what) {
     pthread_mutex_lock(&g_choice_lock);
     g_wanted = choice;
     pthread_mutex_unlock(&g_choice_lock);
-    publish_palette(H, choice_palette(&choice));
+    publish_choice(H, &choice);
 }
 
 /* This root callback runs on the UI thread, before drawing. Let the engine drop
@@ -352,8 +366,8 @@ int tg_mod_init(const tg_host *host) {
     const tg_palette *initial = !strcmp(THEME_NAMES[choice.index], "Custom") ? &g_custom
                                 : theme_palette(THEME_NAMES[choice.index]);
     __atomic_store_n(&g_palette, initial, __ATOMIC_RELEASE);
-    publish_palette(host, initial);
+    publish_choice(host, &choice);
     __atomic_store_n(&g_ready, 1, __ATOMIC_RELEASE);
-    TG_LOG(host, TG_INFO, "palette %s", THEME_NAMES[choice.index]);
+    TG_LOG(host, TG_INFO, "palette %s%s", THEME_NAMES[choice.index], choice.dark ? "" : " (light console)");
     return 0;
 }
