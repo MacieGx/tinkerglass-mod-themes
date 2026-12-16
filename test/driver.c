@@ -16,6 +16,7 @@ static int fake_dladdr(const void *, Dl_info *);
 #undef dladdr
 
 static const char *choice = "Original";
+static const char *dark_mode = "1";
 static const char *missing;
 static int library, other, errors, warnings, args[4], loads, load_ok = 1;
 static bitmap stock = { .format = 1, .w = 3, .h = 2 };
@@ -130,6 +131,7 @@ static int config(const char *mod, const char *key, char *out, int n) {
         if (!choice) return -1;
         return snprintf(out, (size_t)n, "%s", choice);
     }
+    if (!mod && !strcmp(key, "dark")) return snprintf(out, (size_t)n, "%s", dark_mode);
     assert(0);
     return -1;
 }
@@ -179,12 +181,19 @@ static void assert_palette_file(const tg_palette *want) {
         return;
     }
     assert(fp);
-    tg_palette_file f;
-    assert(fread(&f, 1, sizeof f, fp) == sizeof f);
-    assert(fgetc(fp) == EOF);
+    /* shapes make it a version 2 file; without them it stays the version 1 file */
+    const tg_style *style = NULL;
+    static const tg_style none;
+    const tg_palette *console = theme_console(choice, dark_mode[0] != '0', &style);
+    if (console && want == theme_palette(choice)) want = console;   /* Windows 7: the translucent one */
+    tg_style_file f = { .style = none };
+    size_t size = style ? sizeof f : sizeof f.head;
+    assert(fread(&f, 1, sizeof f, fp) == size);
     fclose(fp);
-    assert(f.magic == TG_PALETTE_MAGIC && f.version == TG_PALETTE_VERSION);
-    assert(memcmp(&f.palette, want, sizeof *want) == 0);
+    assert(f.head.magic == TG_PALETTE_MAGIC);
+    assert(f.head.version == (style ? TG_PALETTE_VERSION_STYLED : TG_PALETTE_VERSION));
+    assert(memcmp(&f.head.palette, want, sizeof *want) == 0);
+    assert(memcmp(&f.style, style ? style : &none, sizeof none) == 0);
 }
 
 int main(void) {
@@ -328,6 +337,31 @@ int main(void) {
         assert(cached_pixels[1] == (next ? next->color[TG_PAL_CARD_EDGE] : TG_THEME_STOCK_MENU_BACKGROUND_BORDER));
         assert(g_palette == next);
     }
+    /* Dark mode off: the console gets the light variant, DJI's menus keep the dark palette. */
+    choice = "Windows 98";
+    tg_mod_changed(TG_CHANGED_CONFIG);
+    CoreRoot__DoesNeedUpdate(&library);
+    const tg_style *shapes = NULL;
+    assert(theme_console(choice, 1, &shapes) == theme_palette(choice) && shapes);
+    assert(shapes->flags == (TG_STYLE_BEVEL | TG_STYLE_CHECKBOX | TG_STYLE_TRACKBAR) && shapes->square == 100);
+    assert_palette_file(theme_palette(choice));
+    int light_cleans = cleans;
+    dark_mode = "0";
+    tg_mod_changed(TG_CHANGED_CONFIG);
+    CoreRoot__DoesNeedUpdate(&library);
+    assert(cleans == light_cleans && g_palette == theme_palette(choice));
+    assert_palette_file(&THEME_LIGHT[THEME_WINDOWS_98]);
+    assert(theme_console(choice, 0, &shapes) == &THEME_LIGHT[THEME_WINDOWS_98] && shapes->bevel_light == 0xffffffff);
+    choice = "Ember";
+    tg_mod_changed(TG_CHANGED_CONFIG);
+    assert_palette_file(&THEME_LIGHT[THEME_EMBER]);
+    assert(!theme_console("Original", 0, &shapes) && !shapes);
+    assert(theme_console("Windows 7", 1, &shapes) == &THEME_GLASS_WINDOWS_7 && shapes->modal >> 24 == 0xff);
+    assert(theme_palette("Windows 7")->color[TG_PAL_CARD] >> 24 == 0xff && THEME_GLASS_WINDOWS_7.color[TG_PAL_CARD] >> 24 < 0xff);
+    dark_mode = "1";
+    choice = "Custom";
+    tg_mod_changed(TG_CHANGED_CONFIG);
+    CoreRoot__DoesNeedUpdate(&library);
     /* Custom data file edits arrive via TG_CHANGED_DATA and keep role opacity. */
     write_custom_conf("card=#123aBC\nline=#010203\n");
     tg_mod_changed(TG_CHANGED_DATA);

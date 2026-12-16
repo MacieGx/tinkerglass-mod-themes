@@ -38,17 +38,23 @@ test("manifest validates with live palette config and custom.conf data slot", as
   const { settingsText } = await modImport("host/core/src/plan.ts");
   const manifest = validateManifest(manifestJson);
   assert.equal(manifest.schema, 3);
-  assert.equal(manifest.sdk, "^1.2.0");
-  assert.equal(manifest.requires?.["core.settings"], "^1.4.0");
+  assert.equal(manifest.sdk, "^1.3.0");
+  assert.equal(manifest.requires?.["core.settings"], "^1.5.0");
   assert.equal(manifest.default, false);
   const config = manifest.config!;
   assert.deepEqual(config.palette.options, contract.theme.names);
   assert.equal(config.palette.default, "Tinkerglass");
-  assert.equal(needsReload(manifest, ["palette"]), false);
+  assert.equal(needsReload(manifest, ["palette", "dark"]), false);
+  assert.equal(config.dark.default, true);
+  assert.deepEqual(config.dark.when, { palette: contract.theme.names.filter((n) => n !== "Original" && n !== "Custom") });
   assert.equal(manifest.data?.custom.file, "custom.conf");
   const lines = settingsText([{ id: manifest.id, manifest, files: [] } as never]);
   assert.match(lines, /^live\tthemes\tpalette$/m);
+  assert.match(lines, /^live\tthemes\tdark$/m);
 });
+
+const key = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, "_");
+const named = contract.theme.names.filter((n) => n !== "Original" && n !== "Custom").map(key);
 
 const luminance = (argb: number) => [16, 8, 0].map((s) => {
   const v = ((argb >>> s) & 255) / 255;
@@ -57,9 +63,24 @@ const luminance = (argb: number) => [16, 8, 0].map((s) => {
 const contrast = (a: number, b: number) =>
   (Math.max(luminance(a), luminance(b)) + 0.05) / (Math.min(luminance(a), luminance(b)) + 0.05);
 
+test("every palette has a light variant, and a style has a value for each tg_style field", () => {
+  assert.deepEqual(Object.keys(contract.theme_light), named);
+  for (const block of [contract.theme_style, contract.theme_light_style])
+    for (const [name, style] of Object.entries(block)) {
+      assert.ok(named.includes(name), name);
+      assert.equal(style.length, contract.theme.style_fields.length, name);
+    }
+  assert.deepEqual(Object.keys(contract.theme_style), Object.keys(contract.theme_light_style));
+  for (const [name, colors] of Object.entries(contract.theme_console)) {
+    assert.ok(named.includes(name), name);
+    assert.equal(colors.length, contract.theme.roles.length, name);
+  }
+});
+
 test("each named palette keeps body text and selected controls readable", () => {
-  for (const name of ["tinkerglass", "ember", "ocean", "violet", "joshua", "neon"] as const) {
-    const colors = contract.theme[name];
+  const all = [...named.map((n) => [n, (contract.theme as unknown as Record<string, number[]>)[n]] as const),
+               ...named.map((n) => [`${n} (light)`, (contract.theme_light as Record<string, number[]>)[n]] as const)];
+  for (const [name, colors] of all) {
     assert.equal(colors.length, contract.theme.roles.length, name);
     const at = (role: string) => colors[contract.theme.roles.indexOf(role)];
     for (const fg of ["text", "muted"])
@@ -98,6 +119,11 @@ test("standalone panel renders active theme preview, selector, and conditional C
     assert.deepEqual(cards.map((c) => c[1]), ["Tinkerglass"]);
     assert.match(cards[0][0], /Default/);
     assert.match(html, /<select\b[^>]*id="themes-palette"/);
+    assert.match(html, /<input\b[^>]*id="themes-dark"[^>]*checked/);
+    const lightManifest = { ...manifest, config: { ...manifest.config!, dark: { ...manifest.config!.dark, default: false } } };
+    const light = render(Panel, { props: { client: mockClient(lightManifest) } }).body;
+    const lightCard = (contract.theme_light.tinkerglass[contract.theme.roles.indexOf("card")] & 0xffffff).toString(16).padStart(6, "0");
+    assert.match(light, new RegExp(`--card:\\s*#${lightCard}`), "Dark mode off previews the light variant");
     assert.doesNotMatch(html, /type="color"/);
 
     const palettes = Object.fromEntries(Object.entries(contract.theme)
@@ -109,7 +135,7 @@ test("standalone panel renders active theme preview, selector, and conditional C
       assert.equal(previews.length, 1, name);
       assert.equal(previews[0][1], name);
       if (name !== "Custom") assert.doesNotMatch(selected, /type="color"/);
-      const palette = palettes[["Original", "Custom"].includes(name) ? "tinkerglass" : name.toLowerCase()];
+      const palette = palettes[["Original", "Custom"].includes(name) ? "tinkerglass" : key(name)];
       for (const [css, role] of [["card", "card"], ["edge", "card_edge"], ["accent", "accent"], ["ink", "accent_ink"]]) {
         const hex = (palette[contract.theme.roles.indexOf(role)] & 0xffffff).toString(16).padStart(6, "0");
         assert.match(previews[0][0], new RegExp(`--${css}:\\s*#${hex}`), name);
